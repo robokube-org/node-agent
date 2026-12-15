@@ -1,0 +1,28 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "robokube-worker"
+version = "0.1.0"
+description = "Universal thin hardware edge worker for RoboKube"
+requires-python = ">=3.10"
+dependencies = [
+    "httpx>=0.27.0",
+    "pillow>=10.0.0",
+    "python-dotenv>=1.0.0",
+]
+
+[project.optional-dependencies]
+can = ["python-can>=4.4.0"]
+camera = ["opencv-python-headless>=4.9.0"]
+livekit = ["livekit>=0.17.0"]
+all = ["python-can>=4.4.0", "opencv-python-headless>=4.9.0", "livekit>=0.17.0"]
+
+[project.scripts]
+robokube-worker = "robokube_worker.agent:main"
+robokube-relay = "robokube_worker.relay:main"
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
