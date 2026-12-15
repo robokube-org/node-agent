@@ -21,7 +21,7 @@ WORKDIR /app
 COPY pyproject.toml README.md ./
 RUN mkdir -p src/robokube_worker \
     && touch src/robokube_worker/__init__.py \
-    && uv pip install --system --no-cache ".[all]" "gpiod>=2.2.0" \
+    && uv pip install --system --no-cache ".[all]" "gpiod>=2.2.0" "setuptools>=68" \
     && rm -rf src
 
 COPY src ./src
