@@ -13,12 +13,19 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     libglib2.0-0 \
     && rm -rf /var/lib/apt/lists/*
 
+COPY --from=ghcr.io/astral-sh/uv:latest /uv /usr/local/bin/uv
+
 WORKDIR /app
 
+# Install third-party dependencies first so code edits in src/ reuse this layer.
 COPY pyproject.toml README.md ./
-COPY src ./src
+RUN mkdir -p src/robokube_worker \
+    && touch src/robokube_worker/__init__.py \
+    && uv pip install --system --no-cache ".[all]" "gpiod>=2.2.0" \
+    && rm -rf src
 
-RUN pip install --upgrade pip \
-    && pip install ".[all]" "gpiod>=2.2.0"
+COPY src ./src
+RUN pip install --no-deps --no-build-isolation .
 
 ENTRYPOINT ["node-agent"]
+
