@@ -19,8 +19,8 @@ WORKDIR /app
 
 # Install third-party dependencies first so code edits in src/ reuse this layer.
 COPY pyproject.toml README.md ./
-RUN mkdir -p src/robokube_worker \
-    && touch src/robokube_worker/__init__.py \
+RUN mkdir -p src/robokube_node_agent \
+    && touch src/robokube_node_agent/__init__.py \
     && uv pip install --system --no-cache ".[all]" "gpiod>=2.2.0" "setuptools>=68" \
     && rm -rf src
 

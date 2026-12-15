@@ -20,9 +20,9 @@ livekit = ["livekit>=0.17.0"]
 all = ["python-can>=4.4.0", "opencv-python-headless>=4.9.0", "livekit>=0.17.0"]
 
 [project.scripts]
-node-agent = "robokube_worker.agent:main"
-robokube-worker = "robokube_worker.agent:main"
-robokube-relay = "robokube_worker.relay:main"
+node-agent = "robokube_node_agent.agent:main"
+robokube-worker = "robokube_node_agent.agent:main"
+robokube-relay = "robokube_node_agent.relay:main"
 
 [tool.setuptools.packages.find]
 where = ["src"]
