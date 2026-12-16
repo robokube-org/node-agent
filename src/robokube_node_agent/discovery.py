@@ -45,6 +45,39 @@ def _discover_windows_dshow_cameras() -> list[dict[str, str]]:
     return cameras
 
 
+def _query_v4l2_capture(device_path: str) -> tuple[bool, str]:
+    """Return (is_video_capture, card_name) via Linux VIDIOC_QUERYCAP ioctl."""
+    import fcntl
+    import struct
+
+    VIDIOC_QUERYCAP = 0x80685600
+    V4L2_CAP_VIDEO_CAPTURE = 0x00000001
+    V4L2_CAP_DEVICE_CAPS = 0x80000000
+
+    buf = bytearray(104)
+    try:
+        fd = os.open(device_path, os.O_RDONLY | os.O_NONBLOCK)
+        try:
+            fcntl.ioctl(fd, VIDIOC_QUERYCAP, buf, True)
+        finally:
+            os.close(fd)
+    except OSError:
+        return False, ""
+
+    card = bytes(buf[16:48]).split(b"\x00", 1)[0].decode("utf-8", errors="replace").strip()
+    caps, dev_caps = struct.unpack_from("<II", buf, 84)
+    effective_caps = dev_caps if (caps & V4L2_CAP_DEVICE_CAPS) else caps
+    return bool(effective_caps & V4L2_CAP_VIDEO_CAPTURE), card
+
+
+def _clean_camera_card(card: str) -> str:
+    # Many UVC cameras report duplicated "USB Camera: USB Camera".
+    parts = [p.strip() for p in card.split(":") if p.strip()]
+    if len(parts) == 2 and parts[0] == parts[1]:
+        return parts[0]
+    return card or "Camera"
+
+
 def _discover_cameras() -> list[dict[str, str]]:
     if platform.system() == "Windows":
         return _discover_windows_dshow_cameras()
@@ -60,10 +93,14 @@ def _discover_cameras() -> list[dict[str, str]]:
         real = os.path.realpath(path)
         if real in seen_real:
             continue
+        is_capture, card = _query_v4l2_capture(real)
+        if not is_capture:
+            continue
         seen_real.add(real)
         short = os.path.basename(path).replace("-video-index0", "")
         video_name = os.path.basename(real)
-        cameras.append({"device": path, "label": f"USB Camera ({video_name} · {short.split('-')[-1]})"})
+        port_tag = short.split("-")[-1]
+        cameras.append({"device": path, "label": f"{_clean_camera_card(card)} ({video_name} · {port_tag})"})
 
     if cameras:
         return cameras
@@ -71,6 +108,9 @@ def _discover_cameras() -> list[dict[str, str]]:
     for path in sorted(glob.glob("/dev/v4l/by-id/*video-index0")):
         real = os.path.realpath(path)
         if real in seen_real:
+            continue
+        is_capture, _ = _query_v4l2_capture(real)
+        if not is_capture:
             continue
         seen_real.add(real)
         name = os.path.basename(path).replace("-video-index0", "").replace("_", " ")
@@ -80,7 +120,9 @@ def _discover_cameras() -> list[dict[str, str]]:
         return cameras
 
     for path in sorted(glob.glob("/dev/video*")):
-        cameras.append({"device": path, "label": os.path.basename(path)})
+        is_capture, card = _query_v4l2_capture(path)
+        if is_capture:
+            cameras.append({"device": path, "label": f"{_clean_camera_card(card)} ({os.path.basename(path)})"})
     return cameras
 
 
