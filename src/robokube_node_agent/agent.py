@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import asyncio
+import io
 import logging
 import os
 import signal
@@ -9,6 +11,7 @@ from typing import Any
 
 import httpx
 from dotenv import load_dotenv
+from PIL import Image
 
 from .discovery import discover_hardware
 from .hal import (
@@ -275,6 +278,73 @@ class EdgeWorker:
         self._states.clear()
 
     def _camera_loop(self, cam: VideoSource) -> None:
+        try:
+            from livekit import rtc  # type: ignore
+        except ImportError:
+            log.warning("LiveKit SDK not installed; falling back to HTTP frame upload for %s", cam.cam_id)
+            self._camera_http_loop(cam)
+            return
+
+        asyncio.run(self._camera_livekit_loop(cam, rtc))
+
+    async def _camera_livekit_loop(self, cam: VideoSource, rtc: Any) -> None:
+        period = 1.0 / max(1, cam.fps)
+        token_url = f"{self.server_url}/api/nodes/{self.node_id}/livekit-publish-token"
+
+        while not self._stop_event.is_set() and not self._cam_stop.is_set():
+            room = None
+            try:
+                async with httpx.AsyncClient(timeout=5.0, headers=self.headers) as client:
+                    resp = await client.post(token_url, json={"cameraId": cam.cam_id})
+                if resp.status_code == 503:
+                    log.info("LiveKit not configured on server; falling back to HTTP frames for %s", cam.cam_id)
+                    await asyncio.to_thread(self._camera_http_loop, cam)
+                    return
+                resp.raise_for_status()
+                tok = resp.json()
+
+                room = rtc.Room()
+                await room.connect(tok["serverUrl"], tok["token"])
+                source = rtc.VideoSource(cam.width, cam.height)
+                track = rtc.LocalVideoTrack.create_video_track(cam.cam_id, source)
+                options = rtc.TrackPublishOptions(source=rtc.TrackSource.SOURCE_CAMERA)
+                await room.local_participant.publish_track(track, options)
+                log.info("Camera %s publishing directly to LiveKit (%s)", cam.cam_id, tok["serverUrl"])
+
+                sent = 0
+                while not self._stop_event.is_set() and not self._cam_stop.is_set():
+                    t0 = time.monotonic()
+                    jpeg = await asyncio.to_thread(cam.read_jpeg)
+                    if jpeg:
+                        try:
+                            img = Image.open(io.BytesIO(jpeg)).convert("RGBA")
+                            if img.size != (cam.width, cam.height):
+                                img = img.resize((cam.width, cam.height))
+                            frame = rtc.VideoFrame(
+                                cam.width, cam.height, rtc.VideoBufferType.RGBA, img.tobytes()
+                            )
+                            source.capture_frame(frame)
+                            sent += 1
+                            if sent == 1 or sent % 150 == 0:
+                                log.info("Camera %s published LiveKit frame #%d (%dx%d)", cam.cam_id, sent, cam.width, cam.height)
+                        except Exception as exc:
+                            log.warning("Camera %s frame decode error: %s", cam.cam_id, exc)
+                    elapsed = time.monotonic() - t0
+                    if elapsed < period:
+                        await asyncio.sleep(period - elapsed)
+                    else:
+                        await asyncio.sleep(0)
+            except Exception as exc:
+                log.warning("Camera %s LiveKit publish error, retrying in 3s: %s", cam.cam_id, exc)
+                await asyncio.sleep(3.0)
+            finally:
+                if room is not None:
+                    try:
+                        await room.disconnect()
+                    except Exception:
+                        pass
+
+    def _camera_http_loop(self, cam: VideoSource) -> None:
         period = 1.0 / max(1, cam.fps)
         url = f"{self.server_url}/api/nodes/{self.node_id}/cameras/{cam.cam_id}/frame"
         sent = 0
