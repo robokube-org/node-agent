@@ -70,8 +70,102 @@ class EdgeWorker:
         self._io: dict[str, IoChannel] = {}
         self._actuator_to_bus: dict[str, ActuatorBus] = {}
         self._states: dict[str, ActuatorState] = {}
+        self._availability: dict[str, dict[str, str]] = {}
+        self._bus_meta: dict[ActuatorBus, tuple[str, dict[str, Any], list[ActuatorSpec]]] = {}
+        self._io_meta: dict[str, dict[str, Any]] = {}
+        self._failed_buses: dict[str, tuple[dict[str, Any], list[ActuatorSpec]]] = {}
+        self._failed_io: dict[str, dict[str, Any]] = {}
+        self._failed_cameras: dict[str, dict[str, Any]] = {}
         self._cam_threads: list[threading.Thread] = []
         self._cam_stop = threading.Event()
+
+    def _mark_online(self, key: str) -> None:
+        self._availability[key] = {"state": "online"}
+
+    def _mark_unavailable(self, key: str, reason: str, message: str) -> None:
+        self._availability[key] = {"state": "unavailable", "reason": reason, "message": message}
+
+    def _open_bus(self, bus_cfg: dict[str, Any], specs: list[ActuatorSpec], *, is_reconnect: bool = False) -> bool:
+        bus_id = str(bus_cfg["id"])
+        try:
+            bus = create_actuator_bus(bus_cfg, specs)
+            bus.connect()
+            if is_reconnect:
+                try:
+                    bus.set_mode("idle", None)
+                except Exception:
+                    pass
+            self._buses.append(bus)
+            self._bus_meta[bus] = (bus_id, bus_cfg, specs)
+            for s in specs:
+                self._actuator_to_bus[s.id] = bus
+                self._mark_online(f"actuator:{s.id}")
+            self._failed_buses.pop(bus_id, None)
+            self._mark_online(f"bus:{bus_id}")
+            if is_reconnect:
+                log.info("Reconnected bus '%s'", bus_id)
+            return True
+        except Exception as exc:
+            msg = str(exc)
+            if bus_id not in self._failed_buses:
+                log.warning("Bus '%s' unavailable: %s", bus_id, msg)
+            self._failed_buses[bus_id] = (bus_cfg, specs)
+            self._mark_unavailable(f"bus:{bus_id}", "hardware_unavailable", msg)
+            for s in specs:
+                self._mark_unavailable(f"actuator:{s.id}", "bus_offline", f"{bus_id}: {msg}")
+            return False
+
+    def _open_io(self, io_cfg: dict[str, Any], *, is_reconnect: bool = False) -> bool:
+        cid = str(io_cfg.get("id", "unknown"))
+        try:
+            ch = create_io_channel(io_cfg)
+            self._io[ch.channel_id] = ch
+            self._io_meta[ch.channel_id] = io_cfg
+            self._failed_io.pop(cid, None)
+            self._mark_online(f"io:{ch.channel_id}")
+            if is_reconnect:
+                log.info("Reconnected IO channel '%s'", ch.channel_id)
+            return True
+        except Exception as exc:
+            msg = str(exc)
+            if cid not in self._failed_io:
+                log.warning("IO channel '%s' unavailable: %s", cid, msg)
+            self._failed_io[cid] = io_cfg
+            self._mark_unavailable(f"io:{cid}", "hardware_unavailable", msg)
+            return False
+
+    def _open_camera(self, cam_cfg: dict[str, Any], *, is_reconnect: bool = False) -> bool:
+        cam_id = str(cam_cfg.get("id", "unknown"))
+        try:
+            cam = create_video_source(cam_cfg)
+            cam.open()
+            self._cameras.append(cam)
+            t = threading.Thread(target=self._camera_loop, args=(cam,), daemon=True)
+            t.start()
+            self._cam_threads.append(t)
+            self._failed_cameras.pop(cam_id, None)
+            self._mark_online(f"camera:{cam_id}")
+            if is_reconnect:
+                log.info("Reconnected camera '%s'", cam_id)
+            return True
+        except Exception as exc:
+            msg = str(exc)
+            if cam_id not in self._failed_cameras:
+                log.warning("Camera '%s' unavailable: %s", cam_id, msg)
+            self._failed_cameras[cam_id] = cam_cfg
+            self._mark_unavailable(f"camera:{cam_id}", "hardware_unavailable", msg)
+            return False
+
+    def _retry_failed_hardware(self) -> None:
+        if not (self._failed_buses or self._failed_io or self._failed_cameras):
+            return
+        with self._lock:
+            for bus_id, (bus_cfg, specs) in list(self._failed_buses.items()):
+                self._open_bus(bus_cfg, specs, is_reconnect=True)
+            for cid, io_cfg in list(self._failed_io.items()):
+                self._open_io(io_cfg, is_reconnect=True)
+            for cam_id, cam_cfg in list(self._failed_cameras.items()):
+                self._open_camera(cam_cfg, is_reconnect=True)
 
     def register(self) -> dict[str, Any]:
         resp = httpx.post(
@@ -102,6 +196,12 @@ class EdgeWorker:
 
     def apply_manifest(self, manifest: dict[str, Any]) -> None:
         self._teardown_hal()
+        self._availability.clear()
+        self._bus_meta.clear()
+        self._io_meta.clear()
+        self._failed_buses.clear()
+        self._failed_io.clear()
+        self._failed_cameras.clear()
 
         self._manifest_version = int(manifest.get("version", 1))
         self._control_rate_hz = int(manifest.get("controlRateHz", 50))
@@ -127,24 +227,14 @@ class EdgeWorker:
         for bus_cfg in manifest.get("buses", []):
             bus_id = str(bus_cfg["id"])
             specs = actuators_by_bus.get(bus_id, [])
-            bus = create_actuator_bus(bus_cfg, specs)
-            bus.connect()
-            self._buses.append(bus)
-            for s in specs:
-                self._actuator_to_bus[s.id] = bus
+            self._open_bus(bus_cfg, specs)
 
         for io_cfg in manifest.get("ioChannels", []):
-            ch = create_io_channel(io_cfg)
-            self._io[ch.channel_id] = ch
+            self._open_io(io_cfg)
 
         self._cam_stop.clear()
         for cam_cfg in manifest.get("cameras", []):
-            cam = create_video_source(cam_cfg)
-            cam.open()
-            self._cameras.append(cam)
-            t = threading.Thread(target=self._camera_loop, args=(cam,), daemon=True)
-            t.start()
-            self._cam_threads.append(t)
+            self._open_camera(cam_cfg)
 
         log.info(
             "Loaded manifest v%d: %d buses, %d actuators, %d cameras, %d IO",
@@ -287,26 +377,73 @@ class EdgeWorker:
         dt = 1.0 / max(5, self._control_rate_hz)
         last_sync = 0.0
         sync_interval = 0.05  # 20 Hz telemetry/command sync
+        last_reconnect = 0.0
+        reconnect_interval = 5.0
 
         try:
             while not self._stop_event.is_set():
                 t0 = time.monotonic()
 
+                if t0 - last_reconnect >= reconnect_interval:
+                    last_reconnect = t0
+                    self._retry_failed_hardware()
+
                 with self._lock:
                     merged: dict[str, ActuatorState] = {}
+                    failed_buses: list[ActuatorBus] = []
                     for bus in self._buses:
-                        merged.update(bus.step(dt))
+                        try:
+                            merged.update(bus.step(dt))
+                        except Exception as exc:
+                            meta = self._bus_meta.get(bus)
+                            bus_id = meta[0] if meta else getattr(bus, "bus_id", str(bus))
+                            log.warning("Bus '%s' failed during step, detaching: %s", bus_id, exc)
+                            self._mark_unavailable(f"bus:{bus_id}", "hardware_lost", str(exc))
+                            if meta:
+                                self._failed_buses[bus_id] = (meta[1], meta[2])
+                                for s in meta[2]:
+                                    self._mark_unavailable(f"actuator:{s.id}", "bus_offline", f"{bus_id}: {exc}")
+                            failed_buses.append(bus)
+                    for bus in failed_buses:
+                        if bus in self._buses:
+                            self._buses.remove(bus)
+                        self._bus_meta.pop(bus, None)
+                        for aid, mapped_bus in list(self._actuator_to_bus.items()):
+                            if mapped_bus is bus:
+                                self._actuator_to_bus.pop(aid, None)
+                        try:
+                            bus.close()
+                        except Exception:
+                            pass
                     self._states = merged
 
                 if t0 - last_sync >= sync_interval:
                     last_sync = t0
+                    io_values: dict[str, float] = {}
+                    for cid, ch in list(self._io.items()):
+                        try:
+                            io_values[cid] = ch.get_value()
+                        except Exception as exc:
+                            log.warning("IO channel '%s' read failed, detaching: %s", cid, exc)
+                            self._mark_unavailable(f"io:{cid}", "hardware_lost", str(exc))
+                            io_cfg = self._io_meta.pop(cid, None)
+                            if io_cfg:
+                                self._failed_io[cid] = io_cfg
+                            try:
+                                ch.close()
+                            except Exception:
+                                pass
+                            self._io.pop(cid, None)
                     telemetry = {
                         "timestampNs": time.time_ns(),
                         "actuators": {aid: st.to_dict() for aid, st in self._states.items()},
-                        "io": {cid: ch.get_value() for cid, ch in self._io.items()},
+                        "io": io_values,
                     }
                     try:
-                        payload: dict[str, Any] = {"telemetry": telemetry}
+                        payload: dict[str, Any] = {
+                            "telemetry": telemetry,
+                            "availability": dict(self._availability),
+                        }
                         sending_caps = self._send_caps
                         if sending_caps:
                             payload["capabilities"] = discover_hardware()
